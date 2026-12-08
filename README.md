@@ -24,6 +24,9 @@ Original mod by **Nithin Kumar (`@Nithinkumaru777`)**. This release includes tar
    - Dynamically detects virtual VPN adapters (**Radmin VPN `26.x.x.x`**, **Hamachi `25.x.x.x`**, **Tailscale `100.64–127.x.x`**, **ZeroTier**, and WireGuard/VPN interfaces) ahead of your local LAN IP (`192.168.x.x` / `10.x.x.x`)—so clicking **Host** automatically copies the correct shareable VPN IP with zero hardcoded addresses.
 5. **Display & Graphics Stability:**
    - Configured UE4SS to use `GraphicsAPI = dx11` with `GuiConsoleEnabled = 0` and removed forced `-borderless` launch flags from `play_coop.py` so your `GameUserSettings.ini` windowed/resolution preferences are respected without black-screen issues.
+6. **GOG Storefront Auto-Detection & Save-Overwrite Protection (`play_coop.py`):**
+   - Automatically detects GOG builds (`goggame-*.info`) and launches with `-Storefront=GOGOnlineSubsystem` via `GSS2.exe`.
+   - Stopped `ensure_starter_saves()` from overwriting existing saves in `%LOCALAPPDATA%\GSS2\Saved\SaveGames\` on every launch, and skips copying RV-Camp-dependent starter saves when `DLC008_RVCamp.pak` is not installed (preventing `"Cannot load DLC save without DLC!"` errors).
 
 ---
 
@@ -80,7 +83,11 @@ Original mod by **Nithin Kumar (`@Nithinkumaru777`)**. This release includes tar
 - **Guest cannot connect / stays on "Connecting to Host station...":**
   - Verify both players are in the same Radmin VPN / ZeroTier / Hamachi network and that the Host pasted the VPN IP (`26.x.x.x` / `25.x.x.x`), not a `192.168.x.x` local address (unless playing on the same home Wi-Fi/LAN).
   - Allow inbound **UDP port `7777`** in Windows Firewall on the Host PC.
+- **"Cannot load DLC save without DLC!" when clicking Continue or Load:**
+  - That message appears if a save slot in `%LOCALAPPDATA%\GSS2\Saved\SaveGames\` (such as bundled starter saves from older co-op packages) was saved with a DLC that is not installed in your `GSS2\Content\Paks\` folder (e.g., `DLC008_RVCamp.pak`).
+  - `play_coop.py` automatically detects GOG builds (`-Storefront=GOGOnlineSubsystem`) and refuses to overwrite your existing saves or plant RV-Camp-locked starter saves when that DLC is missing. Start a **New Game** (or remove incompatible third-party `.sav` files from `%LOCALAPPDATA%\GSS2\Saved\SaveGames\`) to create a clean save matching your installed DLCs.
 - **Need to play solo without co-op:**
   - Launch `GSS2-Win64-Shipping.exe` normally; with no active co-op session, the mod keeps game-thread hooks idle.
 - **Checking mod logs:**
   - Runtime logs are written to `GSS2\Binaries\Win64\UE4SS.log`.
+

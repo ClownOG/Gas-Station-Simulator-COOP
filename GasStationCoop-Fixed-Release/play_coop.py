@@ -230,32 +230,60 @@ def find_game_directory():
                 return cand
     return cur_dir
 
+def _get_game_root(game_dir):
+    if os.path.basename(os.path.normpath(game_dir)).lower() == "win64":
+        return os.path.abspath(os.path.join(game_dir, "..", "..", ".."))
+    return game_dir
+
+def _is_gog_build(game_root):
+    try:
+        for name in os.listdir(game_root):
+            if name.startswith("goggame-") and name.endswith(".info"):
+                return True
+    except Exception:
+        pass
+    return False
+
 def ensure_starter_saves(game_dir):
     cur_dir = os.path.dirname(os.path.abspath(__file__))
+    game_root = _get_game_root(game_dir)
     src_saves = os.path.join(cur_dir, "SaveGames")
     if not os.path.exists(src_saves):
-        alt = os.path.join(game_dir, "SaveGames")
+        alt = os.path.join(game_root, "SaveGames")
         if os.path.exists(alt):
             src_saves = alt
+    if not os.path.exists(src_saves):
+        return
+
+    # Skip starter saves that require RV Camp DLC if DLC008_RVCamp.pak is not installed
+    src_slots = os.path.join(src_saves, "SaveSlots.sav")
+    rvcamp_pak = os.path.join(game_root, "GSS2", "Content", "Paks", "DLC008_RVCamp.pak")
+    if os.path.exists(src_slots) and not os.path.exists(rvcamp_pak):
+        try:
+            with open(src_slots, "rb") as f:
+                if b"EDLCName::RVCAMP" in f.read():
+                    return
+        except Exception:
+            pass
 
     target_dirs = []
     appdata = os.getenv("LOCALAPPDATA")
     if appdata:
         target_dirs.append(os.path.join(appdata, "GSS2", "Saved", "SaveGames"))
-    target_dirs.append(os.path.join(game_dir, "GSS2", "Saved", "SaveGames"))
+    target_dirs.append(os.path.join(game_root, "GSS2", "Saved", "SaveGames"))
 
-    if os.path.exists(src_saves):
-        import shutil
-        for tdir in target_dirs:
-            try:
-                os.makedirs(tdir, exist_ok=True)
-                for sav_file in os.listdir(src_saves):
-                    if sav_file.endswith(".sav"):
-                        src_f = os.path.join(src_saves, sav_file)
-                        dst_f = os.path.join(tdir, sav_file)
+    import shutil
+    for tdir in target_dirs:
+        try:
+            os.makedirs(tdir, exist_ok=True)
+            for sav_file in os.listdir(src_saves):
+                if sav_file.endswith(".sav"):
+                    src_f = os.path.join(src_saves, sav_file)
+                    dst_f = os.path.join(tdir, sav_file)
+                    if not os.path.exists(dst_f):
                         shutil.copy2(src_f, dst_f)
-            except Exception:
-                pass
+        except Exception:
+            pass
 
 def launch_game_process(role, target_ip="127.0.0.1", character="biker", player_name="Player"):
     game_dir = find_game_directory()
@@ -309,12 +337,17 @@ def launch_game_process(role, target_ip="127.0.0.1", character="biker", player_n
         subprocess.Popen(cmd, cwd=game_dir, creationflags=CREATE_NO_WINDOW)
 
     # Respect GameUserSettings.ini (e.g. Windowed 1280x720) instead of forcing -borderless
-    args = [
-        exe_path,
-        "-nosplash",
-    ]
+    game_root = _get_game_root(game_dir)
+    root_launcher = os.path.join(game_root, "GSS2.exe")
+    if _is_gog_build(game_root):
+        launch_exe = root_launcher if os.path.exists(root_launcher) else exe_path
+        launch_cwd = game_root if launch_exe == root_launcher else game_dir
+        args = [launch_exe, "-Storefront=GOGOnlineSubsystem", "-nosplash"]
+    else:
+        launch_cwd = game_dir
+        args = [exe_path, "-nosplash"]
 
-    subprocess.Popen(args, cwd=game_dir, creationflags=CREATE_NO_WINDOW)
+    subprocess.Popen(args, cwd=launch_cwd, creationflags=CREATE_NO_WINDOW)
 
 
 class LauncherApi:
