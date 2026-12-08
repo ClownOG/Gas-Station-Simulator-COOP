@@ -27,6 +27,10 @@ Original mod by **Nithin Kumar (`@Nithinkumaru777`)**. This release includes tar
 6. **GOG Storefront Auto-Detection & Save-Overwrite Protection (`play_coop.py`):**
    - Automatically detects GOG builds (`goggame-*.info`) and launches with `-Storefront=GOGOnlineSubsystem` via `GSS2.exe`.
    - Stopped `ensure_starter_saves()` from overwriting existing saves in `%LOCALAPPDATA%\GSS2\Saved\SaveGames\` on every launch, and skips copying RV-Camp-dependent starter saves when `DLC008_RVCamp.pak` is not installed (preventing `"Cannot load DLC save without DLC!"` errors).
+7. **Fixed `UE4SS` `EXCEPTION_ACCESS_VIOLATION` Co-op Crashes (`Mods\GasStationCoop\scripts\main.lua`):**
+   - Added `IsObjValid`, `IsActorAlive`, and `IsWorldTearingDown` checks before every cached `UObject` / `UActorComponent` call (`HostSendTransforms`, `DriveProxies`, `SyncTimeLoop`, `SuppressGuestWorld`, `SpawnRemotePuppet`, and UI hooks) so GC'd or destroyed actors never cause C++ access violations.
+   - Added a 6-second level-entry grace period (`WORLD_READY_GRACE`) before running `SuppressGuestWorld()` or entity/puppet replication, preventing actor destruction during Unreal `BeginPlay` and level streaming.
+   - Added a 3-second menu-ready delay in `TryTriggerLevelLoad()` and stopped Guest auto-load from racing `StartNewGame()` when no save exists.
 
 ---
 

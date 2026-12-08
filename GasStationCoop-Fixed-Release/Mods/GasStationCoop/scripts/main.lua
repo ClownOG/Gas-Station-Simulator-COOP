@@ -30,6 +30,26 @@ local function SafeExec(fn)
     end)
 end
 
+local function IsObjValid(obj)
+    if not obj then return false end
+    local ok, v = pcall(function() return obj:IsValid() end)
+    return ok and v == true
+end
+
+local function IsWorldTearingDown(w)
+    if not IsObjValid(w) then return true end
+    local td = false
+    pcall(function() td = (w.bIsTearingDown == true) end)
+    return td
+end
+
+local function IsActorAlive(actor)
+    if not IsObjValid(actor) then return false end
+    local destroying = false
+    pcall(function() destroying = (actor.bActorIsBeingDestroyed == true) end)
+    return not destroying
+end
+
 local GetLocalPlayer -- defined below; the player's own world is the only reliable "current" world
 local CachedWorld = nil
 local CachedWorldIsMenu = false
@@ -41,6 +61,7 @@ local CachedSkyActor = nil
 local LastSkyScanClock = -10.0
 local CachedMenuWidget = nil
 local LastMenuScanClock = -10.0
+local MenuFirstSeenClock = nil
 local CachedFuelStations = nil
 local LastFuelStationScanClock = -10.0
 local CachedCarWashes = nil
@@ -52,15 +73,15 @@ local function GetCurrentWorld()
     -- FindAllOf("World") also returns the menu world still waiting for GC, which made the
     -- host think it never left the menu and re-run "open DemoMapka" every 8 seconds.
     local player = GetLocalPlayer()
-    if player then
+    if IsActorAlive(player) then
         local ok, w = pcall(function() return player:GetWorld() end)
-        if ok and w and w:IsValid() then
+        if ok and IsObjValid(w) and not IsWorldTearingDown(w) then
             CachedWorld = w
             CachedWorldIsMenu = false
             return w
         end
     end
-    if CachedWorld and CachedWorld:IsValid() then
+    if IsObjValid(CachedWorld) and not IsWorldTearingDown(CachedWorld) then
         return CachedWorld
     end
     CachedWorld = nil
@@ -69,12 +90,17 @@ local function GetCurrentWorld()
         return nil
     end
     LastWorldScanClock = now
-    local worlds = FindAllOf("World")
+    local worlds = nil
+    pcall(function() worlds = FindAllOf("World") end)
     if worlds and #worlds > 0 then
         for _, w in ipairs(worlds) do
-            if w:IsValid() and not w:GetFullName():find("World /Engine/") then
+            local full = nil
+            if IsObjValid(w) and not IsWorldTearingDown(w) then
+                pcall(function() full = w:GetFullName() end)
+            end
+            if full and not full:find("World /Engine/") then
                 CachedWorld = w
-                CachedWorldIsMenu = (w:GetFullName():lower():find("menu") ~= nil)
+                CachedWorldIsMenu = (full:lower():find("menu") ~= nil)
                 return w
             end
         end
@@ -258,8 +284,12 @@ end
 local CachedLocalPlayer = nil
 local LastLocalPlayerScanClock = -10.0
 GetLocalPlayer = function()
-    if CachedLocalPlayer and CachedLocalPlayer:IsValid() then
-        return CachedLocalPlayer
+    if IsActorAlive(CachedLocalPlayer) then
+        local w = nil
+        pcall(function() w = CachedLocalPlayer:GetWorld() end)
+        if IsObjValid(w) and not IsWorldTearingDown(w) then
+            return CachedLocalPlayer
+        end
     end
     CachedLocalPlayer = nil
     local now = os.clock()
@@ -268,10 +298,20 @@ GetLocalPlayer = function()
     end
     LastLocalPlayerScanClock = now
     -- Only accept the pawn that lives in the station map (stale pawns from a torn-down world don't count)
-    for _, p in ipairs(FindAllOf("PlayerCharacter_BP_C") or {}) do
-        if p:IsValid() and p:GetFullName():lower():find("demomapka") then
-            CachedLocalPlayer = p
-            break
+    local pawns = nil
+    pcall(function() pawns = FindAllOf("PlayerCharacter_BP_C") end)
+    for _, p in ipairs(pawns or {}) do
+        if IsActorAlive(p) then
+            local full = nil
+            local w = nil
+            pcall(function()
+                full = p:GetFullName()
+                w = p:GetWorld()
+            end)
+            if full and full:lower():find("demomapka") and IsObjValid(w) and not IsWorldTearingDown(w) then
+                CachedLocalPlayer = p
+                break
+            end
         end
     end
     return CachedLocalPlayer
@@ -284,6 +324,7 @@ local function InvalidateWorldCaches()
     CachedQuestSubsystem = nil
     CachedSkyActor = nil
     CachedMenuWidget = nil
+    MenuFirstSeenClock = nil
     CachedFuelStations = nil
     CachedCarWashes = nil
     CachedCashShops = nil
@@ -295,10 +336,10 @@ end
 
 local function GetLocalController()
     local player = GetLocalPlayer()
-    if not player then return nil end
+    if not IsActorAlive(player) then return nil end
     local pc = nil
     pcall(function() pc = player.Controller end)
-    if pc and pc:IsValid() then return pc end
+    if IsObjValid(pc) then return pc end
     return nil
 end
 
@@ -375,7 +416,7 @@ end
 -- Crash-Proof Actor Spawner (No Cheat Commands)
 -- ============================================================
 local function SpawnActorFromClass(World, ActorClass, loc, rot)
-    if not World or not World:IsValid() or not ActorClass or not ActorClass:IsValid() then
+    if IsWorldTearingDown(World) or not IsObjValid(ActorClass) then
         return nil
     end
 
@@ -387,25 +428,26 @@ local function SpawnActorFromClass(World, ActorClass, loc, rot)
             spawned = World:SpawnActor(ActorClass, loc, rot)
         end
     end)
-    if spawned and spawned:IsValid() then return spawned end
+    if IsActorAlive(spawned) then return spawned end
 
     -- 2. Try GameplayStatics BeginSpawningActorFromClass
     pcall(function()
         local GPStatics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
-        if GPStatics and GPStatics:IsValid() then
+        if IsObjValid(GPStatics) then
             local transform = {
                 Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
                 Translation = { X = loc.X, Y = loc.Y, Z = loc.Z },
                 Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 }
             }
             local actor = GPStatics:BeginSpawningActorFromClass(World, ActorClass, transform, false, nil)
-            if actor and actor:IsValid() then
+            if IsObjValid(actor) then
                 spawned = GPStatics:FinishSpawningActor(actor, transform)
             end
         end
     end)
 
-    return spawned
+    if IsActorAlive(spawned) then return spawned end
+    return nil
 end
 
 -- ============================================================
@@ -424,7 +466,7 @@ local LastSpawnAttempt = 0
 local PuppetMeshOffsetZ = 0.0
 
 local function SpawnRemotePuppet(World, loc, rot)
-    if not World or not World:IsValid() then return nil end
+    if IsWorldTearingDown(World) then return nil end
 
     CheckPeerStatus()
     local charKey = RemotePlayerChar or "biker"
@@ -435,20 +477,20 @@ local function SpawnRemotePuppet(World, loc, rot)
     local newPuppet = nil
     if charKey == "biker" and charDef.bp then
         local bpClass = StaticFindObject(charDef.bp)
-        if bpClass and bpClass:IsValid() then
+        if IsObjValid(bpClass) then
             newPuppet = SpawnActorFromClass(World, bpClass, loc, rot)
         end
     end
 
     -- 2. General fallback: Spawn SkeletalMeshActor with explicit full-body mesh
-    if not newPuppet or not newPuppet:IsValid() then
+    if not IsActorAlive(newPuppet) then
         local skClass = StaticFindObject("/Script/Engine.SkeletalMeshActor")
-        if skClass and skClass:IsValid() then
+        if IsObjValid(skClass) then
             newPuppet = SpawnActorFromClass(World, skClass, loc, rot)
         end
     end
 
-    if not newPuppet or not newPuppet:IsValid() then
+    if not IsActorAlive(newPuppet) then
         Log("[CO-OP ERROR] Could not spawn PuppetActor!")
         return nil
     end
@@ -456,18 +498,19 @@ local function SpawnRemotePuppet(World, loc, rot)
     -- 3. Configure meshes and materials
     pcall(function()
         newPuppet:SetActorEnableCollision(false)
+        pcall(function() newPuppet:SetActorTickEnabled(false) end)
         local skComp = newPuppet.SkeletalMeshComponent or newPuppet.Body
-        if skComp and skComp:IsValid() then
+        if IsObjValid(skComp) then
             skComp:SetCollisionEnabled(0)
             local bodyMesh = FindOrLoad(charDef.body)
-            if bodyMesh then
+            if IsObjValid(bodyMesh) then
                 skComp:SetSkeletalMesh(bodyMesh, true)
             end
             skComp:SetWorldScale3D({X = 1.0, Y = 1.0, Z = 1.0})
 
             -- Biker's head is a separate skeletal mesh: make it follow the body's pose
             local head = newPuppet.Head
-            if head and head:IsValid() then
+            if IsObjValid(head) then
                 pcall(function() head:SetMasterPoseComponent(skComp, true) end)
             end
 
@@ -477,10 +520,10 @@ local function SpawnRemotePuppet(World, loc, rot)
             CachedWalkAnim = PickAnim(AnimCandidates.walk, meshSkel)
             if not CachedIdleAnim then
                 local fallback = FindOrLoad(FALLBACK_BODY)
-                if fallback then
+                if IsObjValid(fallback) then
                     Log(string.format("[CO-OP] No animation fits skeleton %s; switching puppet body to %s", tostring(meshSkel), FALLBACK_BODY))
                     skComp:SetSkeletalMesh(fallback, true)
-                    if head and head:IsValid() then pcall(function() head:SetVisibility(false, false) end) end
+                    if IsObjValid(head) then pcall(function() head:SetVisibility(false, false) end) end
                     meshSkel = SkeletonName(fallback)
                     CachedIdleAnim = PickAnim(AnimCandidates.idle, meshSkel)
                     CachedWalkAnim = PickAnim(AnimCandidates.walk, meshSkel)
@@ -488,8 +531,9 @@ local function SpawnRemotePuppet(World, loc, rot)
             end
             CachedWalkAnim = CachedWalkAnim or CachedIdleAnim
             Log(string.format("[CO-OP] Puppet skeleton %s | idle=%s walk=%s", tostring(meshSkel),
-                CachedIdleAnim and CachedIdleAnim:GetFullName() or "NONE", CachedWalkAnim and CachedWalkAnim:GetFullName() or "NONE"))
-            if CachedIdleAnim then
+                IsObjValid(CachedIdleAnim) and CachedIdleAnim:GetFullName() or "NONE",
+                IsObjValid(CachedWalkAnim) and CachedWalkAnim:GetFullName() or "NONE"))
+            if IsObjValid(CachedIdleAnim) then
                 pcall(function() skComp:PlayAnimation(CachedIdleAnim, true) end)
             end
         end
@@ -498,22 +542,27 @@ local function SpawnRemotePuppet(World, loc, rot)
     PuppetMeshOffsetZ = 0.0
     pcall(function()
         local skComp = newPuppet.SkeletalMeshComponent or newPuppet.Body
-        PuppetMeshOffsetZ = skComp:K2_GetComponentLocation().Z - newPuppet:K2_GetActorLocation().Z
+        if IsObjValid(skComp) then
+            PuppetMeshOffsetZ = skComp:K2_GetComponentLocation().Z - newPuppet:K2_GetActorLocation().Z
+        end
     end)
 
     PuppetActor = newPuppet
-    Log(string.format("[CO-OP] Remote puppet successfully spawned: %s (mesh Z offset %.1f)", PuppetActor:GetFullName(), PuppetMeshOffsetZ))
+    local pName = "Puppet"
+    pcall(function() pName = PuppetActor:GetFullName() end)
+    Log(string.format("[CO-OP] Remote puppet successfully spawned: %s (mesh Z offset %.1f)", pName, PuppetMeshOffsetZ))
 
     -- 4. Spawn 3D World Name Tag above Puppet's head
     local tagClass = StaticFindObject("/Script/Engine.TextRenderActor")
-    if tagClass and tagClass:IsValid() then
+    if IsObjValid(tagClass) then
         local tagLoc = { X = loc.X, Y = loc.Y, Z = loc.Z + NAMETAG_HEIGHT }
         NameTagActor = SpawnActorFromClass(World, tagClass, tagLoc, rot)
-        if NameTagActor and NameTagActor:IsValid() then
+        if IsActorAlive(NameTagActor) then
             pcall(function()
                 NameTagActor:SetActorEnableCollision(false)
+                pcall(function() NameTagActor:SetActorTickEnabled(false) end)
                 local tr = NameTagActor.TextRender
-                if tr and tr:IsValid() then
+                if IsObjValid(tr) then
                     -- Plain ASCII: the TextRender font has no emoji glyphs (rendered as a box)
                     local label = string.format("%s [%s]", RemotePlayerName, RemotePlayerRole)
                     tr:SetText(label)
@@ -527,7 +576,9 @@ local function SpawnRemotePuppet(World, loc, rot)
                     end
                 end
             end)
-            Log(string.format("[CO-OP] 3D Name Tag created: %s", NameTagActor:GetFullName()))
+            local tName = "TextRenderActor"
+            pcall(function() tName = NameTagActor:GetFullName() end)
+            Log(string.format("[CO-OP] 3D Name Tag created: %s", tName))
         end
     end
 
@@ -543,10 +594,13 @@ local LastStateWriteClock = -10.0
 local function SyncLocalPlayerState()
     if not CheckPeerStatus() then return end
     local player = GetLocalPlayer()
-    if not player or not player:IsValid() then return end
+    if not IsActorAlive(player) then return end
 
-    local loc = player:K2_GetActorLocation()
-    local rot = player:K2_GetActorRotation()
+    local loc, rot = nil, nil
+    pcall(function()
+        loc = player:K2_GetActorLocation()
+        rot = player:K2_GetActorRotation()
+    end)
     if not loc or not rot then return end
 
     local now = os.clock()
@@ -560,7 +614,11 @@ local function SyncLocalPlayerState()
 
     -- Actor location is the capsule centre; send feet position so the puppet stands on the ground
     local halfHeight = 0.0
-    pcall(function() halfHeight = player.CapsuleComponent:GetScaledCapsuleHalfHeight() end)
+    pcall(function()
+        if IsObjValid(player.CapsuleComponent) then
+            halfHeight = player.CapsuleComponent:GetScaledCapsuleHalfHeight()
+        end
+    end)
 
     LastSentX, LastSentY, LastSentZ, LastSentYaw = loc.X, loc.Y, loc.Z, rot.Yaw
     LastStateWriteClock = now
@@ -586,12 +644,15 @@ local function DriveRemotePuppet()
 
     x, y, z = tonumber(x), tonumber(y), tonumber(z)
     pitch, yaw, roll = tonumber(pitch), tonumber(yaw), tonumber(roll)
+    if not x or not y or not z or not pitch or not yaw or not roll then return end
 
     local World = GetCurrentWorld()
-    if not World or not World:IsValid() then return end
+    if IsWorldTearingDown(World) then return end
 
     -- Lazy spawn remote puppet if not present
-    if not PuppetActor or not PuppetActor:IsValid() then
+    if not IsActorAlive(PuppetActor) then
+        PuppetActor = nil
+        NameTagActor = nil
         local now = os.time()
         if IsInGameplayWorld() and (now - LastSpawnAttempt >= 2) then
             LastSpawnAttempt = now
@@ -599,7 +660,7 @@ local function DriveRemotePuppet()
         end
     end
 
-    if PuppetActor and PuppetActor:IsValid() then
+    if IsActorAlive(PuppetActor) then
         local newLoc = {X = x, Y = y, Z = z - PuppetMeshOffsetZ}
         local newRot = {Pitch = pitch, Yaw = yaw, Roll = roll}
 
@@ -615,18 +676,19 @@ local function DriveRemotePuppet()
         LastPuppetX = x
         LastPuppetY = y
 
-        local skComp = PuppetActor.SkeletalMeshComponent or PuppetActor.Body
-        if skComp and skComp:IsValid() then
+        local skComp = nil
+        pcall(function() skComp = PuppetActor.SkeletalMeshComponent or PuppetActor.Body end)
+        if IsObjValid(skComp) then
             if distMoved > 2.0 then
                 PuppetStillTicks = 0
-                if not IsPuppetWalking and CachedWalkAnim and CachedWalkAnim:IsValid() then
+                if not IsPuppetWalking and IsObjValid(CachedWalkAnim) then
                     IsPuppetWalking = true
                     pcall(function() skComp:PlayAnimation(CachedWalkAnim, true) end)
                 end
             else
                 -- Relay updates arrive with gaps; only idle after ~300 ms without movement to avoid flicker
                 PuppetStillTicks = PuppetStillTicks + 1
-                if IsPuppetWalking and PuppetStillTicks >= 6 and CachedIdleAnim and CachedIdleAnim:IsValid() then
+                if IsPuppetWalking and PuppetStillTicks >= 6 and IsObjValid(CachedIdleAnim) then
                     IsPuppetWalking = false
                     pcall(function() skComp:PlayAnimation(CachedIdleAnim, true) end)
                 end
@@ -634,12 +696,13 @@ local function DriveRemotePuppet()
         end
 
         -- Update 3D Floating Billboard Name Tag
-        if NameTagActor and NameTagActor:IsValid() then
+        if IsActorAlive(NameTagActor) then
             local tagLoc = {X = x, Y = y, Z = z + NAMETAG_HEIGHT}
             local tagYaw = yaw
             local localPlayer = GetLocalPlayer()
-            if localPlayer and localPlayer:IsValid() then
-                local pLoc = localPlayer:K2_GetActorLocation()
+            if IsActorAlive(localPlayer) then
+                local pLoc = nil
+                pcall(function() pLoc = localPlayer:K2_GetActorLocation() end)
                 if pLoc then
                     local vX = pLoc.X - x
                     local vY = pLoc.Y - y
@@ -687,12 +750,18 @@ local PendingRemoteDone = {} -- partner finished these; finish locally as soon a
 
 -- "ClassName /Game/Path.Asset" -> "/Game/Path.Asset"
 local function PathOf(obj)
-    local full = obj:GetFullName()
+    if not IsObjValid(obj) then return nil end
+    local full = nil
+    pcall(function() full = obj:GetFullName() end)
+    if not full then return nil end
     return full:match("^%S+%s+(.+)$") or full
 end
 
 local function ObjectPath(obj)
-    return PathOf(obj:GetClass())
+    if not IsObjValid(obj) then return nil end
+    local cls = nil
+    pcall(function() cls = obj:GetClass() end)
+    return PathOf(cls)
 end
 
 local function ResetQuestTracking()
@@ -701,13 +770,13 @@ local function ResetQuestTracking()
 end
 
 local function GetActiveObjective()
-    if CachedQuestSubsystem and CachedQuestSubsystem:IsValid() then
+    if IsObjValid(CachedQuestSubsystem) then
         local obj = nil
         pcall(function()
             local line = CachedQuestSubsystem:GetFollowedQuestLine()
-            if line and line:IsValid() then obj = line.ActiveObjective end
+            if IsObjValid(line) then obj = line.ActiveObjective end
         end)
-        if obj and obj:IsValid() then return obj end
+        if IsObjValid(obj) then return obj end
         return nil
     end
     CachedQuestSubsystem = nil
@@ -715,15 +784,17 @@ local function GetActiveObjective()
     if now - LastQuestSubScanClock < 2.0 then return nil end
     LastQuestSubScanClock = now
 
-    for _, qs in ipairs(FindAllOf("QuestSubsystem") or {}) do
-        if qs:IsValid() then
+    local subsystems = nil
+    pcall(function() subsystems = FindAllOf("QuestSubsystem") end)
+    for _, qs in ipairs(subsystems or {}) do
+        if IsObjValid(qs) then
             CachedQuestSubsystem = qs
             local obj = nil
             pcall(function()
                 local line = qs:GetFollowedQuestLine()
-                if line and line:IsValid() then obj = line.ActiveObjective end
+                if IsObjValid(line) then obj = line.ActiveObjective end
             end)
-            if obj and obj:IsValid() then return obj end
+            if IsObjValid(obj) then return obj end
             return nil
         end
     end
@@ -811,18 +882,42 @@ end
 -- The player's own trucks (Rudy/Towy) are local to each world and never replicated or removed
 local function PlayerVehicleSet()
     local set = {}
-    for _, v in ipairs(FindAllOf("PlayerVehicle") or {}) do
-        if v:IsValid() then set[v:GetFullName()] = true end
+    local vehicles = nil
+    pcall(function() vehicles = FindAllOf("PlayerVehicle") end)
+    for _, v in ipairs(vehicles or {}) do
+        if IsActorAlive(v) then
+            local full = nil
+            pcall(function() full = v:GetFullName() end)
+            if full then set[full] = true end
+        end
     end
     return set
 end
 
 local function EachEntityActor(fn)
+    local World = GetCurrentWorld()
+    if IsWorldTearingDown(World) then return end
     local skipCars = PlayerVehicleSet()
+    local lp = GetLocalPlayer()
+    local pc = GetLocalController()
     for _, def in ipairs(ENTITY_KINDS) do
-        for _, actor in ipairs(FindAllOf(def.class) or {}) do
-            if actor:IsValid() and not (def.kind == "car" and skipCars[actor:GetFullName()]) then
-                fn(actor, def)
+        local list = nil
+        pcall(function() list = FindAllOf(def.class) end)
+        for _, actor in ipairs(list or {}) do
+            if IsActorAlive(actor) and actor ~= lp and actor ~= pc then
+                local full = nil
+                local owner = nil
+                local actorWorld = nil
+                pcall(function()
+                    full = actor:GetFullName()
+                    owner = actor:GetOwner()
+                    actorWorld = actor:GetWorld()
+                end)
+                local isPlayerOwned = (owner ~= nil and (owner == lp or owner == pc))
+                local inCurWorld = (not IsObjValid(actorWorld)) or (actorWorld == World)
+                if full and inCurWorld and not isPlayerOwned and not (def.kind == "car" and skipCars[full]) then
+                    fn(actor, def)
+                end
             end
         end
     end
@@ -831,23 +926,37 @@ end
 -- Visible mesh components of an actor (pawn/vehicle Mesh first) and their mesh asset paths
 local function CollectMeshes(actor, def)
     local comps, seen = {}, {}
+    if not IsActorAlive(actor) then return comps end
     local function add(c)
-        if #comps >= def.maxParts or not c or not c:IsValid() then return end
-        local key = c:GetFullName()
-        if seen[key] then return end
+        if #comps >= def.maxParts or not IsObjValid(c) then return end
+        local key = nil
+        pcall(function() key = c:GetFullName() end)
+        if not key or seen[key] then return end
         local visible = true
         pcall(function() visible = c:IsVisible() end)
-        local mesh = c[def.meshProp]
-        if visible and mesh and mesh:IsValid() then
-            seen[key] = true
-            table.insert(comps, {comp = c, path = PathOf(mesh)})
+        local mesh = nil
+        pcall(function() mesh = c[def.meshProp] end)
+        if visible and IsObjValid(mesh) then
+            local path = PathOf(mesh)
+            if path then
+                seen[key] = true
+                table.insert(comps, {comp = c, path = path})
+            end
         end
     end
     pcall(function() add(actor.Mesh) end)
     local compClass = StaticFindObject("/Script/Engine." .. def.comp)
-    pcall(function()
-        actor:K2_GetComponentsByClass(compClass):ForEach(function(_, elem) add(elem:get()) end)
-    end)
+    if IsObjValid(compClass) then
+        pcall(function()
+            local arr = actor:K2_GetComponentsByClass(compClass)
+            if arr then
+                arr:ForEach(function(_, elem)
+                    local ok, c = pcall(function() return elem:get() end)
+                    if ok then add(c) end
+                end)
+            end
+        end)
+    end
     return comps
 end
 
@@ -859,18 +968,22 @@ local function HostScanEntities()
         seen[id] = true
         if HostEntities[id] or HostEntityCount >= MAX_ENTITIES then return end
         local comps = CollectMeshes(actor, def)
-        if #comps == 0 then return end
+        if #comps == 0 or not IsObjValid(comps[1].comp) then return end
         local meshes = {}
         for _, c in ipairs(comps) do table.insert(meshes, c.path) end
         HostEntities[id] = {actor = actor, kind = def.kind, comp = comps[1].comp, meshes = meshes}
         HostEntityCount = HostEntityCount + 1
     end)
+    local toRemove = {}
     for id, e in pairs(HostEntities) do
-        if not seen[id] or not e.actor:IsValid() then
-            HostEntities[id] = nil
-            HostEntityCount = HostEntityCount - 1
-            SendEvent("ENT_DEL " .. id)
+        if not seen[id] or not IsActorAlive(e.actor) or not IsObjValid(e.comp) then
+            table.insert(toRemove, id)
         end
+    end
+    for _, id in ipairs(toRemove) do
+        HostEntities[id] = nil
+        HostEntityCount = math.max(0, HostEntityCount - 1)
+        SendEvent("ENT_DEL " .. id)
     end
 end
 
@@ -878,30 +991,42 @@ end
 local function HostSendTransforms(force)
     local batch = {}
     local chunk, len = {}, 0
+    local toRemove = {}
     local function flush()
         if #chunk > 0 then table.insert(batch, "ENTS " .. table.concat(chunk, ";")) end
         chunk, len = {}, 0
     end
     for id, e in pairs(HostEntities) do
-        if not e.announced then
-            table.insert(batch, string.format("ENT_NEW %s %s %s", id, e.kind, table.concat(e.meshes, "|")))
-            e.announced = true
-        end
-        local s = nil
-        pcall(function()
-            local l, r = e.comp:K2_GetComponentLocation(), e.comp:K2_GetComponentRotation()
-            local last = e.last
-            if force or not last or math.abs(l.X - last.X) + math.abs(l.Y - last.Y) + math.abs(l.Z - last.Z) > 1.0
-                or math.abs(r.Yaw - last.Yaw) > 1.0 then
-                e.last = {X = l.X, Y = l.Y, Z = l.Z, Yaw = r.Yaw}
-                s = string.format("%s %.1f %.1f %.1f %.1f %.1f %.1f", id, l.X, l.Y, l.Z, r.Pitch, r.Yaw, r.Roll)
+        if not IsActorAlive(e.actor) or not IsObjValid(e.comp) then
+            table.insert(toRemove, id)
+        else
+            if not e.announced then
+                table.insert(batch, string.format("ENT_NEW %s %s %s", id, e.kind, table.concat(e.meshes, "|")))
+                e.announced = true
             end
-        end)
-        if s then
-            if len + #s + 1 > MAX_LINE then flush() end
-            table.insert(chunk, s)
-            len = len + #s + 1
+            local s = nil
+            pcall(function()
+                local l, r = e.comp:K2_GetComponentLocation(), e.comp:K2_GetComponentRotation()
+                if l and r then
+                    local last = e.last
+                    if force or not last or math.abs(l.X - last.X) + math.abs(l.Y - last.Y) + math.abs(l.Z - last.Z) > 1.0
+                        or math.abs(r.Yaw - last.Yaw) > 1.0 then
+                        e.last = {X = l.X, Y = l.Y, Z = l.Z, Yaw = r.Yaw}
+                        s = string.format("%s %.1f %.1f %.1f %.1f %.1f %.1f", id, l.X, l.Y, l.Z, r.Pitch, r.Yaw, r.Roll)
+                    end
+                end
+            end)
+            if s then
+                if len + #s + 1 > MAX_LINE then flush() end
+                table.insert(chunk, s)
+                len = len + #s + 1
+            end
         end
+    end
+    for _, id in ipairs(toRemove) do
+        HostEntities[id] = nil
+        HostEntityCount = math.max(0, HostEntityCount - 1)
+        table.insert(batch, "ENT_DEL " .. id)
     end
     flush()
     SendEventsBatch(batch)
@@ -911,50 +1036,71 @@ end
 local function HostSendRoster()
     local ids = {}
     for id, e in pairs(HostEntities) do
-        table.insert(ids, id)
-        e.announced = false
+        if IsActorAlive(e.actor) and IsObjValid(e.comp) then
+            table.insert(ids, id)
+            e.announced = false
+        end
     end
     SendEvent("ENT_ROSTER " .. table.concat(ids, ","))
     HostSendTransforms(true)
 end
 
 local function DestroyProxy(p)
+    if not p then return end
     for _, a in ipairs(p.parts or {}) do
-        pcall(function() if a:IsValid() then a:K2_DestroyActor() end end)
+        if IsActorAlive(a) then
+            pcall(function() a:K2_DestroyActor() end)
+        end
     end
     p.parts = nil
+    p.body = nil
+    p.idle = nil
+    p.walk = nil
 end
 
 local function SpawnProxy(p)
     local World = GetCurrentWorld()
-    if not World then return end
+    if IsWorldTearingDown(World) or not p or not p.target then return end
     local t = p.target
     local loc = {X = t.X, Y = t.Y, Z = t.Z}
     local rot = {Pitch = t.Pitch, Yaw = t.Yaw, Roll = t.Roll}
     local isStatic = (p.kind == "trash")
     local cls = StaticFindObject(isStatic and "/Script/Engine.StaticMeshActor" or "/Script/Engine.SkeletalMeshActor")
+    if not IsObjValid(cls) then return end
     p.parts = {}
-    for _, path in ipairs(p.meshes) do
+    p.body = nil
+    for _, path in ipairs(p.meshes or {}) do
         local mesh = FindOrLoad(path)
-        local a = mesh and SpawnActorFromClass(World, cls, loc, rot)
-        if a and a:IsValid() then
+        local a = IsObjValid(mesh) and SpawnActorFromClass(World, cls, loc, rot)
+        if IsActorAlive(a) then
             pcall(function()
                 a:SetActorEnableCollision(false)
+                pcall(function() a:SetActorTickEnabled(false) end)
                 local c = isStatic and a.StaticMeshComponent or a.SkeletalMeshComponent
-                pcall(function() c:SetMobility(2) end) -- Movable, or K2_SetActorLocation is ignored
-                pcall(function() c:SetCollisionEnabled(0) end)
-                if isStatic then c:SetStaticMesh(mesh) else c:SetSkeletalMesh(mesh, true) end
-                -- Extra character parts (head, hair, clothes) follow the body's pose
-                if p.body then c:SetMasterPoseComponent(p.body, true) else p.body = c end
+                if IsObjValid(c) then
+                    pcall(function() c:SetMobility(2) end) -- Movable, or K2_SetActorLocation is ignored
+                    pcall(function() c:SetCollisionEnabled(0) end)
+                    if isStatic then c:SetStaticMesh(mesh) else c:SetSkeletalMesh(mesh, true) end
+                    -- Extra character parts (head, hair, clothes) follow the body's pose
+                    if IsObjValid(p.body) then
+                        c:SetMasterPoseComponent(p.body, true)
+                    else
+                        p.body = c
+                    end
+                end
             end)
             table.insert(p.parts, a)
         end
     end
-    if p.kind == "npc" and p.body then
-        local skel = SkeletonName(p.body.SkeletalMesh)
-        p.idle = PickAnim(AnimCandidates.idle, skel)
-        p.walk = PickAnim(AnimCandidates.walk, skel) or p.idle
-        if p.idle then pcall(function() p.body:PlayAnimation(p.idle, true) end) end
+    if p.kind == "npc" and IsObjValid(p.body) then
+        local skMesh = nil
+        pcall(function() skMesh = p.body.SkeletalMesh end)
+        local skel = IsObjValid(skMesh) and SkeletonName(skMesh) or nil
+        if skel then
+            p.idle = PickAnim(AnimCandidates.idle, skel)
+            p.walk = PickAnim(AnimCandidates.walk, skel) or p.idle
+            if IsObjValid(p.idle) then pcall(function() p.body:PlayAnimation(p.idle, true) end) end
+        end
     end
     p.cur = {X = t.X, Y = t.Y, Z = t.Z, Pitch = t.Pitch, Yaw = t.Yaw, Roll = t.Roll}
     p.walking, p.still = false, 0
@@ -966,9 +1112,10 @@ end
 
 -- Guest, 20 Hz: smooth proxies toward the host's latest 10 Hz transforms
 local function DriveProxies()
+    if IsWorldTearingDown(GetCurrentWorld()) then return end
     for _, p in pairs(Proxies) do
         if p.target and not p.parts then SpawnProxy(p) end
-        if p.parts and p.cur then
+        if p.parts and p.cur and p.target then
             local c, t = p.cur, p.target
             local dx, dy, dz = t.X - c.X, t.Y - c.Y, t.Z - c.Z
             local dYaw = math.abs((t.Yaw - c.Yaw + 180) % 360 - 180)
@@ -979,10 +1126,12 @@ local function DriveProxies()
                 local loc = {X = c.X, Y = c.Y, Z = c.Z}
                 local rot = {Pitch = c.Pitch, Yaw = c.Yaw, Roll = c.Roll}
                 for _, part in ipairs(p.parts) do
-                    pcall(function() part:K2_SetActorLocationAndRotation(loc, rot, false, {}, false) end)
+                    if IsActorAlive(part) then
+                        pcall(function() part:K2_SetActorLocationAndRotation(loc, rot, false, {}, false) end)
+                    end
                 end
             end
-            if p.kind == "npc" and p.body and p.walk then
+            if p.kind == "npc" and IsObjValid(p.body) and IsObjValid(p.walk) then
                 if dx * dx + dy * dy > 25 then
                     p.still = 0
                     if not p.walking then
@@ -991,7 +1140,7 @@ local function DriveProxies()
                     end
                 else
                     p.still = p.still + 1
-                    if p.walking and p.still >= 6 then
+                    if p.walking and p.still >= 6 and IsObjValid(p.idle) then
                         p.walking = false
                         pcall(function() p.body:PlayAnimation(p.idle, true) end)
                     end
@@ -1011,21 +1160,36 @@ end
 -- Guest: stop the local AI director and remove everything it already spawned
 local LastAiMgrSuppressClock = -20.0
 local function SuppressGuestWorld()
+    if IsWorldTearingDown(GetCurrentWorld()) then return end
     local now = os.clock()
     if now - LastAiMgrSuppressClock >= 10.0 then
         LastAiMgrSuppressClock = now
-        for _, mgr in ipairs(FindAllOf("AIManager") or {}) do
-            pcall(function() mgr.MaxVehiclesOnMap = 0 end)
-            pcall(function() mgr:SetComponentTickEnabled(false) end)
+        local mgrs = nil
+        pcall(function() mgrs = FindAllOf("AIManager") end)
+        for _, mgr in ipairs(mgrs or {}) do
+            if IsObjValid(mgr) then
+                pcall(function() mgr.MaxVehiclesOnMap = 0 end)
+                pcall(function() mgr:SetComponentTickEnabled(false) end)
+            end
         end
-        for _, sp in ipairs(FindAllOf("AISpawnPoint") or {}) do
-            pcall(function() sp:SetActorTickEnabled(false) end)
+        local sps = nil
+        pcall(function() sps = FindAllOf("AISpawnPoint") end)
+        for _, sp in ipairs(sps or {}) do
+            if IsActorAlive(sp) then
+                pcall(function() sp:SetActorTickEnabled(false) end)
+            end
         end
     end
     local removed = 0
     EachEntityActor(function(actor)
-        pcall(function() actor:K2_DestroyActor() end)
-        removed = removed + 1
+        if IsActorAlive(actor) then
+            local full = ""
+            pcall(function() full = actor:GetFullName() end)
+            if not full:find("Player") and not full:find("GameMode") and not full:find("GameState") and not full:find("Controller") and not full:find("HUD") then
+                pcall(function() actor:K2_DestroyActor() end)
+                removed = removed + 1
+            end
+        end
     end)
     if removed > 0 then Log(string.format("[WORLD] Removed %d local guest actors (host world is authoritative)", removed)) end
 end
@@ -1077,13 +1241,16 @@ local function HandleCoopEvent(cmd, args)
         if cmd == "MONEY" and Role == "guest" then
             local targetMoney = tonumber(args)
             local pc = GetLocalController()
-            if targetMoney and pc then
+            if targetMoney and IsObjValid(pc) then
                 -- Report our own earnings/spending first so the host balance doesn't erase them
                 ReportGuestMoneyDelta()
-                local cur = pc:GetMoney()
-                local delta = targetMoney - cur
-                if math.abs(delta) >= 0.05 then
-                    pcall(function() pc:Cheat_AddMoney(delta) end)
+                local cur = nil
+                pcall(function() cur = pc:GetMoney() end)
+                if cur then
+                    local delta = targetMoney - cur
+                    if math.abs(delta) >= 0.05 then
+                        pcall(function() pc:Cheat_AddMoney(delta) end)
+                    end
                 end
                 LastAppliedHostMoney = targetMoney
             end
@@ -1346,17 +1513,20 @@ local function HandleCoopEvent(cmd, args)
             local h, m, d, tod, skyTod = args:match("(%-?%d+)%s+(%-?%d+)%s+(%-?%d+)%s+([%d.-]+)%s+([%d.-]+)")
             if not h then return end
             local World = GetCurrentWorld()
-            local gs = World and World.GameState
-            if gs and gs:IsValid() then
+            if IsWorldTearingDown(World) then return end
+            local gs = nil
+            pcall(function() gs = World.GameState end)
+            if IsObjValid(gs) then
                 pcall(function()
                     gs.TimeStruct = {Minutes = tonumber(m), Hours = tonumber(h), Days = tonumber(d), TimeOfDay = tonumber(tod)}
                 end)
             end
             local sky = GetCachedSkyActor()
-            if sky and sky:IsValid() and tonumber(skyTod) >= 0 then
+            local skyVal = tonumber(skyTod)
+            if IsObjValid(sky) and skyVal and skyVal >= 0 then
                 pcall(function()
                     sky["Animate Time of Day"] = false
-                    sky["Time of Day"] = tonumber(skyTod)
+                    sky["Time of Day"] = skyVal
                     local fRot = sky["Set Sun and Moon Rotation"]
                     if fRot then fRot(sky) end
                     local fMat = sky["Set Material Variables"]
@@ -1426,15 +1596,24 @@ end
 local function SyncTimeLoop()
     if Role ~= "host" then return end
     local World = GetCurrentWorld()
-    local gs = World and World.GameState
-    if not gs or not gs:IsValid() then return end
-    local t = gs.TimeStruct
+    if IsWorldTearingDown(World) then return end
+    local gs = nil
+    pcall(function() gs = World.GameState end)
+    if not IsObjValid(gs) then return end
+    local h, m, d, tod = nil, nil, nil, nil
+    pcall(function()
+        local t = gs.TimeStruct
+        if t then
+            h, m, d, tod = t.Hours, t.Minutes, t.Days, t.TimeOfDay
+        end
+    end)
+    if h == nil or m == nil or d == nil or tod == nil then return end
     local skyTod = -1.0
     local sky = GetCachedSkyActor()
-    if sky and sky:IsValid() then
+    if IsObjValid(sky) then
         pcall(function() skyTod = sky["Time of Day"] end)
     end
-    SendEvent(string.format("TIME %d %d %d %.3f %.3f", t.Hours, t.Minutes, t.Days, t.TimeOfDay, skyTod))
+    SendEvent(string.format("TIME %d %d %d %.3f %.3f", h, m, d, tod, skyTod))
 end
 
 -- ============================================================
@@ -1501,21 +1680,33 @@ end
 -- Robust Multi-Stage Station Level Entry Layer
 -- ============================================================
 local HasEnteredGameplay = false
-local MAX_LEVEL_LOAD_ATTEMPTS = 2
+local GameplayEnterClock = 0.0
+local WORLD_READY_GRACE = 6.0
+local MENU_READY_DELAY = 3.0
+
+local function IsGameplaySettled()
+    return HasEnteredGameplay
+        and (os.clock() - GameplayEnterClock >= WORLD_READY_GRACE)
+        and IsInGameplayWorld()
+        and not IsWorldTearingDown(GetCurrentWorld())
+end
 
 local function GetCachedMainMenu()
-    if CachedMenuWidget and CachedMenuWidget:IsValid() then
+    if IsObjValid(CachedMenuWidget) then
         return CachedMenuWidget
     end
     CachedMenuWidget = nil
+    MenuFirstSeenClock = nil
     local now = os.clock()
     if now - LastMenuScanClock < 2.0 then
         return nil
     end
     LastMenuScanClock = now
-    local menus = FindAllOf("MainMenuOverviewWidgetBP_C") or {}
-    if #menus > 0 and menus[1]:IsValid() then
+    local menus = nil
+    pcall(function() menus = FindAllOf("MainMenuOverviewWidgetBP_C") end)
+    if menus and #menus > 0 and IsObjValid(menus[1]) then
         CachedMenuWidget = menus[1]
+        MenuFirstSeenClock = now
     end
     return CachedMenuWidget
 end
@@ -1524,6 +1715,7 @@ local function TryTriggerLevelLoad(menu)
     if IsInGameplayWorld() then
         if not HasEnteredGameplay then
             HasEnteredGameplay = true
+            GameplayEnterClock = os.clock()
             LevelLoadInProgress = false
             ShouldAutoLoadLevel = false
             Log("[CO-OP] *** SUCCESSFULLY INSIDE STATION GAMEPLAY (DemoMapka)! ***")
@@ -1535,23 +1727,25 @@ local function TryTriggerLevelLoad(menu)
         return false
     end
 
+    local World = GetCurrentWorld()
+    if IsWorldTearingDown(World) or not CachedWorldIsMenu then
+        return false
+    end
+
     local now = os.time()
     -- The station map takes a while to stream in; don't click again mid-load
     if LevelLoadInProgress and (now - LevelLoadStartTime < 20) then
         return true
     end
 
-    if not menu or not menu:IsValid() then
+    if not IsObjValid(menu) then
         menu = GetCachedMainMenu()
     end
     -- No main menu = loading screen or intro; wait instead of forcing a level change
-    if not menu or not menu:IsValid() then return false end
+    if not IsObjValid(menu) then return false end
 
-    if LevelAttemptCount >= MAX_LEVEL_LOAD_ATTEMPTS then
-        LevelLoadExhausted = true
-        ShouldAutoLoadLevel = false
-        LevelLoadInProgress = false
-        Log("[CO-OP] Auto-load attempts complete; waiting for manual Play or map transition.")
+    -- Wait for menu widgets to finish Construct / UpdateContinueButton
+    if MenuFirstSeenClock and (os.clock() - MenuFirstSeenClock < MENU_READY_DELAY) then
         return false
     end
 
@@ -1560,42 +1754,41 @@ local function TryTriggerLevelLoad(menu)
     LevelLoadStartTime = now
     Log(string.format("[CO-OP] Station Level Load Attempt #%d (Role: %s)...", LevelAttemptCount, tostring(Role)))
 
-    if menu and menu:IsValid() then
-        local canLoad = false
-        pcall(function() canLoad = menu.bCanBeLoaded end)
+    local canLoad = false
+    pcall(function() canLoad = (menu.bCanBeLoaded == true) end)
 
-        if canLoad then
-            Log("[CO-OP] [STAGE 1] Save slot confirmed! Clicking Continue Button...")
-            local s, err = pcall(function()
+    if canLoad then
+        Log("[CO-OP] [STAGE 1] Save slot confirmed! Clicking Continue Button...")
+        local s = pcall(function()
+            if IsObjValid(menu) and menu.BndEvt__ContinueButton_K2Node_ComponentBoundEvent_1_OnClicked__DelegateSignature then
                 menu:BndEvt__ContinueButton_K2Node_ComponentBoundEvent_1_OnClicked__DelegateSignature()
-            end)
-            if s then
-                LevelLoadExhausted = true
-                ShouldAutoLoadLevel = false
-                return true
             end
-        end
+        end)
+        LevelLoadExhausted = true
+        ShouldAutoLoadLevel = false
+        return s
+    end
 
+    if Role == "host" then
         pcall(function()
-            if menu.MapSelectionWidget and menu.MapSelectionWidget:IsValid() then
+            if IsObjValid(menu) and IsObjValid(menu.MapSelectionWidget) then
                 local buttons = menu.MapSelectionWidget.MapsButtons
-                if buttons and #buttons > 0 and buttons[1]:IsValid() then
+                if buttons and #buttons > 0 and IsObjValid(buttons[1]) then
                     pcall(function() buttons[1]:GamePadClick() end)
                     pcall(function() buttons[1]:BndEvt__WBP_MapSelectionButton_Button_22_K2Node_ComponentBoundEvent_0_OnButtonClickedEvent__DelegateSignature() end)
                 end
             end
         end)
-
-        if LevelAttemptCount >= 2 and not canLoad then
+        if IsObjValid(menu) then
             Log("[CO-OP] [STAGE 2] No save to continue, starting a New Game...")
             pcall(function() menu:StartNewGame() end)
-            LevelLoadExhausted = true
-            ShouldAutoLoadLevel = false
         end
+    else
+        Log("[CO-OP] [STAGE 2] Guest has no save to continue; click New Game on the menu to join.")
     end
 
-    -- No raw "open DemoMapka" fallback: it skips the game's own init (no HUD, quests, input, clock),
-    -- which is exactly the broken guest world. If the menu path fails, the player can click Play manually.
+    LevelLoadExhausted = true
+    ShouldAutoLoadLevel = false
     return false
 end
 
@@ -1643,12 +1836,15 @@ end
 pcall(function()
     RegisterHook("/Game/Blueprints/Widgets/MainMenu/MainMenuOverviewWidgetBP.MainMenuOverviewWidgetBP_C:BndEvt__MainMenuOverviewWidgetBP_DLCButton_K2Node_ComponentBoundEvent_3_OnClicked__DelegateSignature", function(self)
         SafeExec(function()
-            local menu = self:get()
-            if Role == "host" or Role == "guest" then
-                if menu.ContinueButton and menu.ContinueButton:IsValid() and menu.bCanBeLoaded then
-                    menu:BndEvt__ContinueButton_K2Node_ComponentBoundEvent_1_OnClicked__DelegateSignature()
+            local menu = nil
+            pcall(function() menu = self:get() end)
+            if (Role == "host" or Role == "guest") and IsObjValid(menu) then
+                local canLoad = false
+                pcall(function() canLoad = (menu.bCanBeLoaded == true) end)
+                if IsObjValid(menu.ContinueButton) and canLoad then
+                    pcall(function() menu:BndEvt__ContinueButton_K2Node_ComponentBoundEvent_1_OnClicked__DelegateSignature() end)
                 else
-                    menu:StartNewGame()
+                    pcall(function() menu:StartNewGame() end)
                 end
                 return
             end
@@ -1693,8 +1889,9 @@ end
 
 pcall(function()
     RegisterHook("/MenuSystemPro/Blueprints/UI/Menus/Ingame/IngameMenuContainerWidgetBP.IngameMenuContainerWidgetBP_C:ResumeGame", function(self)
-        local container = self:get()
-        if container and container:IsValid() then
+        local container = nil
+        pcall(function() container = self:get() end)
+        if IsObjValid(container) then
             pcall(function() container:RemoveFromViewport() end)
             pcall(function() container:SetVisibility(2) end)
         end
@@ -1704,9 +1901,10 @@ end)
 
 pcall(function()
     RegisterHook("/MenuSystemPro/Blueprints/UI/Menus/Ingame/IngameMenuOverviewWidgetBP.IngameMenuOverviewWidgetBP_C:BndEvt__ResumeButton_K2Node_ComponentBoundEvent_1_OnClicked__DelegateSignature", function(self)
-        local overview = self:get()
-        if overview and overview:IsValid() then
-            if overview.IngameMenuWidget and overview.IngameMenuWidget:IsValid() then
+        local overview = nil
+        pcall(function() overview = self:get() end)
+        if IsObjValid(overview) then
+            if IsObjValid(overview.IngameMenuWidget) then
                 pcall(function() overview.IngameMenuWidget:RemoveFromViewport() end)
                 pcall(function() overview.IngameMenuWidget:SetVisibility(2) end)
             end
@@ -1719,9 +1917,10 @@ end)
 
 pcall(function()
     RegisterHook("/MenuSystemPro/Blueprints/UI/Menus/Ingame/IngameMenuOverviewWidgetBP.IngameMenuOverviewWidgetBP_C:OnPressedBack", function(self)
-        local overview = self:get()
-        if overview and overview:IsValid() then
-            if overview.IngameMenuWidget and overview.IngameMenuWidget:IsValid() then
+        local overview = nil
+        pcall(function() overview = self:get() end)
+        if IsObjValid(overview) then
+            if IsObjValid(overview.IngameMenuWidget) then
                 pcall(function() overview.IngameMenuWidget:RemoveFromViewport() end)
                 pcall(function() overview.IngameMenuWidget:SetVisibility(2) end)
             end
@@ -1746,22 +1945,22 @@ RegisterKeyBind(Key.F8, function()
 end)
 
 RegisterKeyBind(Key.F7, function()
-    if not IsInGameplayWorld() then return end
-    local f = io.open("net/remote_player.state", "r")
-    if not f then return end
-    local line = f:read("*line")
-    f:close()
-    if not line or line == "" then return end
-    local x, y, z = line:match("([%d.-]+)%s+([%d.-]+)%s+([%d.-]+)")
-    if not x then return end
-    local player = GetLocalPlayer()
-    if player and player:IsValid() then
-        ExecuteInGameThread(function()
+    SafeExec(function()
+        if not IsInGameplayWorld() then return end
+        local f = io.open("net/remote_player.state", "r")
+        if not f then return end
+        local line = f:read("*line")
+        f:close()
+        if not line or line == "" then return end
+        local x, y, z = line:match("([%d.-]+)%s+([%d.-]+)%s+([%d.-]+)")
+        if not x then return end
+        local player = GetLocalPlayer()
+        if IsActorAlive(player) then
             local targetLoc = {X = tonumber(x) + 100.0, Y = tonumber(y) + 100.0, Z = tonumber(z) + 10.0}
-            player:K2_SetActorLocation(targetLoc, false, {}, false)
+            pcall(function() player:K2_SetActorLocation(targetLoc, false, {}, false) end)
             Log(string.format("[CO-OP] Teleported to partner at (%.1f, %.1f, %.1f)", targetLoc.X, targetLoc.Y, targetLoc.Z))
-        end)
-    end
+        end
+    end)
 end)
 
 -- Guest: F next to a host proxy (trash, vehicle, customer) interacts with it in the host's world
@@ -1811,7 +2010,7 @@ LoopAsync(250, function()
         return false
     end
     SafeExec(function()
-        if not IsInGameplayWorld() then return end
+        if not IsGameplaySettled() then return end
         SyncLocalPlayerState()
         DriveRemotePuppet()
         ProcessIncomingEvents()
@@ -1826,7 +2025,7 @@ LoopAsync(500, function()
         return false
     end
     SafeExec(function()
-        if IsInGameplayWorld() then HostSendTransforms(false) end
+        if IsGameplaySettled() then HostSendTransforms(false) end
     end)
     return false
 end)
@@ -1852,11 +2051,17 @@ LoopAsync(1000, function()
         if IsInGameplayWorld() then
             if not HasEnteredGameplay then
                 HasEnteredGameplay = true
+                GameplayEnterClock = os.clock()
                 LevelLoadInProgress = false
                 ShouldAutoLoadLevel = false
                 RestoreGameplayInput()
                 ResetQuestTracking()
                 Log("[CO-OP] *** CONNECTED TO GAS STATION WORLD! MULTIPLAYER SYNC RUNNING. ***")
+            end
+
+            -- Wait for level BeginPlay & streaming to finish before syncing/destroying actors
+            if not IsGameplaySettled() then
+                return
             end
 
             local peerConnected = CheckPeerStatus()
@@ -1878,6 +2083,7 @@ LoopAsync(1000, function()
             -- Left gameplay world -> invalidate cached actors
             if HasEnteredGameplay then
                 HasEnteredGameplay = false
+                GameplayEnterClock = 0.0
                 PuppetActor = nil
                 NameTagActor = nil
                 InvalidateWorldCaches()
