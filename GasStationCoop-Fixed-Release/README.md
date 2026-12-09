@@ -10,7 +10,7 @@ Original mod by **Nithin Kumar (`@Nithinkumaru777`)**. This release includes tar
 
 1. **Eliminated Game-Thread Stutter & Micro-Freezes (`Mods\GasStationCoop\scripts\main.lua`):**
    - Cached Unreal `UObject` lookups (`PlayerCharacter_BP_C`, `World`, `QuestSubsystem`, `Ultra_Dynamic_Sky_BP_*`, `MainMenuOverviewWidgetBP_C`, and station buildings) with scan cooldowns instead of scanning `GUObjectArray` every tick.
-   - Gated `LoopAsync(250)` and `LoopAsync(500)` **before** calling `ExecuteInGameThread` when playing solo or waiting with no peer connected.
+   - Gated background sync timers (`LoopAsync`) **before** calling `ExecuteInGameThread` when playing solo or waiting with no peer connected.
    - Reduced synchronous disk I/O by only writing `net\local_player.state` when the player moves/rotates (or on heartbeat), batching `net\events.out` writes, and skipping unnecessary `PrintString` / profile polling in gameplay.
    - Removed nested `ExecuteInGameThread` scheduling inside `ProcessIncomingEvents()` and reduced `SuppressGuestWorld()` AI manager scans to safe intervals.
    - Disabled unused global UE4SS engine hooks (`HookInitGameState`, `HookCallFunctionByNameWithArguments`, `HookBeginPlay`, `HookLocalPlayerExec`) in `UE4SS-settings.ini`.
@@ -31,6 +31,11 @@ Original mod by **Nithin Kumar (`@Nithinkumaru777`)**. This release includes tar
    - Added `IsObjValid`, `IsActorAlive`, and `IsWorldTearingDown` checks before every cached `UObject` / `UActorComponent` call (`HostSendTransforms`, `DriveProxies`, `SyncTimeLoop`, `SuppressGuestWorld`, `SpawnRemotePuppet`, and UI hooks) so GC'd or destroyed actors never cause C++ access violations.
    - Added a 6-second level-entry grace period (`WORLD_READY_GRACE`) before running `SuppressGuestWorld()` or entity/puppet replication, preventing actor destruction during Unreal `BeginPlay` and level streaming.
    - Added a 3-second menu-ready delay in `TryTriggerLevelLoad()` and stopped Guest auto-load from racing `StartNewGame()` when no save exists.
+8. **Smooth Co-Op Puppets, Animations & Name Tags (`Mods\GasStationCoop\scripts\main.lua`, `gss_relay.py`):**
+   - Replaced the first-person torso-only `worker` mesh (`Player_Modular_Base_01`) with a verified full-body worker mesh (`SK_GasolineDelivery_B`) so no character renders headless or legless.
+   - Kept puppet/NPC skeletal mesh component ticking and visibility enabled (`VisibilityBasedAnimTickOption = 0`, `SetAnimationMode(1)`, `Play(true)`, `bHiddenInGame = false`, `SetVisibility(true, true)`) so puppets no longer freeze in an A-pose or T-pose.
+   - Added 20 Hz (`50 ms`) client/puppet position & rotation interpolation with velocity-based Walk/Idle animation transitions and 10 Hz IPC sync, and fixed `gss_relay.py` ignoring its own `GSS_BEACON` broadcasts so the Host never overwrites `client_addr` every 1.5s (plus race-safe `local_player.state` sends).
+   - Raised and scaled the floating 3D name tag (`NAMETAG_HEIGHT = 232.0`, `WorldSize = 20.0`) with clean ASCII sanitization so it floats cleanly above the character's head.
 
 ---
 

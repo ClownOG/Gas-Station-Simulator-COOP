@@ -243,6 +243,13 @@ local RemotePlayerRole = "GUEST"
 local RemotePlayerChar = "delivery"
 local LastPeerCheckClock = -10.0
 
+local function SanitizeAsciiLabel(raw, fallback)
+    if not raw then return fallback end
+    local cleaned = raw:gsub("[%c]", ""):gsub("[^%w%s%._%-]", ""):match("^%s*(.-)%s*$")
+    if not cleaned or cleaned == "" then return fallback end
+    return cleaned
+end
+
 local function CheckPeerStatus()
     local now = os.clock()
     if now - LastPeerCheckClock < 0.75 then return IsPeerConnected end
@@ -269,7 +276,7 @@ local function CheckPeerStatus()
     if connected == "1" then
         IsPeerConnected = true
         if role then RemotePlayerRole = role:upper() end
-        if name and name ~= "" then RemotePlayerName = name end
+        if name and name ~= "" then RemotePlayerName = SanitizeAsciiLabel(name, "Partner") end
         if char_id and char_id ~= "" then RemotePlayerChar = char_id end
     else
         IsPeerConnected = false
@@ -359,7 +366,7 @@ local CharacterMeshes = {
     },
     worker = {
         name = "Station Worker",
-        body = "/Game/Assets/Characters/PlayerModularSkeleton/Player_Modular_Base_01.Player_Modular_Base_01"
+        body = "/Game/Assets/Characters/NewBaseMesh/DeliveryGuys/SK_GasolineDelivery_B.SK_GasolineDelivery_B"
     },
     party = {
         name = "Route 66 Party Guy",
@@ -375,7 +382,6 @@ local AnimCandidates = {
         "/Game/Assets/Characters/NewBaseMesh/Animations/Party/ma_DancePeople_Walk_01_anim.ma_DancePeople_Walk_01_anim",
     },
     idle = {
-        "/Game/Assets/Characters/NewBaseMesh/Animations/Movement/Base_Idle_Male_00.Base_Idle_Male_00",
         "/Game/Assets/Characters/NewBaseMesh/Animations/Idles/Idle_01_LookAround.Idle_01_LookAround",
         "/Game/Assets/Characters/Animations/NPCs/Movement/Cleaning/IPC/BaseNPC_Standing_Idle_00.BaseNPC_Standing_Idle_00",
         "/Game/Assets/Characters/Animations/NPCs/Movement/IPC/Idle_01_LookAround.Idle_01_LookAround",
@@ -385,7 +391,7 @@ local AnimCandidates = {
 local FALLBACK_BODY = "/Game/Assets/Characters/NewBaseMesh/DeliveryGuys/SK_Ma_GasolineDelivery_T.SK_Ma_GasolineDelivery_T"
 
 -- Height of the floating name tag above the puppet's feet (tuning knob).
-local NAMETAG_HEIGHT = 200.0
+local NAMETAG_HEIGHT = 232.0
 
 -- StaticFindObject only sees assets already in memory; LoadAsset pulls them from the pak.
 local function FindOrLoad(path)
@@ -455,15 +461,84 @@ end
 -- ============================================================
 local PuppetActor = nil
 local NameTagActor = nil
+local PuppetSkelComp = nil
+local PuppetHeadComp = nil
 local CachedWalkAnim = nil
 local CachedIdleAnim = nil
 local IsPuppetWalking = false
-local PuppetStillTicks = 0
-local LastPuppetX = 0
-local LastPuppetY = 0
+local LastPuppetMoveClock = 0.0
+local LastPuppetStepClock = 0.0
+local PuppetTargetX, PuppetTargetY, PuppetTargetZ = nil, nil, nil
+local PuppetTargetPitch, PuppetTargetYaw, PuppetTargetRoll = 0.0, 0.0, 0.0
+local PuppetCurX, PuppetCurY, PuppetCurZ = nil, nil, nil
+local PuppetCurPitch, PuppetCurYaw, PuppetCurRoll = 0.0, 0.0, 0.0
+local LastPuppetNameTagLabel = nil
+local LastPuppetNameTagRole = nil
 local LastSpawnAttempt = 0
 -- Height of the mesh pivot (feet) above the actor root; Biker_ActorBp's Body is offset inside the BP
 local PuppetMeshOffsetZ = 0.0
+
+local function ResetPuppetState()
+    PuppetActor = nil
+    NameTagActor = nil
+    PuppetSkelComp = nil
+    PuppetHeadComp = nil
+    CachedWalkAnim = nil
+    CachedIdleAnim = nil
+    IsPuppetWalking = false
+    LastPuppetMoveClock = 0.0
+    LastPuppetStepClock = 0.0
+    PuppetTargetX, PuppetTargetY, PuppetTargetZ = nil, nil, nil
+    PuppetTargetPitch, PuppetTargetYaw, PuppetTargetRoll = 0.0, 0.0, 0.0
+    PuppetCurX, PuppetCurY, PuppetCurZ = nil, nil, nil
+    PuppetCurPitch, PuppetCurYaw, PuppetCurRoll = 0.0, 0.0, 0.0
+    LastPuppetNameTagLabel = nil
+    LastPuppetNameTagRole = nil
+    PuppetMeshOffsetZ = 0.0
+end
+
+local function LerpAngle(a, b, f)
+    return a + ((b - a + 180) % 360 - 180) * f
+end
+
+local function ConfigurePuppetMeshComp(comp, visible)
+    if not IsObjValid(comp) then return end
+    pcall(function() comp:SetCollisionEnabled(0) end)
+    pcall(function() comp.bHiddenInGame = not visible end)
+    pcall(function() comp:SetHiddenInGame(not visible, true) end)
+    pcall(function() comp:SetVisibility(visible, true) end)
+    pcall(function() comp.VisibilityBasedAnimTickOption = 0 end)
+    pcall(function() comp:SetComponentTickEnabled(visible) end)
+end
+
+local function PlaySkeletalAnimLoop(skComp, anim, head)
+    if not IsObjValid(skComp) or not IsObjValid(anim) then return end
+    ConfigurePuppetMeshComp(skComp, true)
+    if IsObjValid(head) then
+        ConfigurePuppetMeshComp(head, true)
+        pcall(function() head:SetMasterPoseComponent(skComp, true) end)
+    end
+    pcall(function() skComp:SetAnimationMode(1) end)
+    pcall(function() skComp:PlayAnimation(anim, true) end)
+    pcall(function() skComp:Play(true) end)
+end
+
+local function ApplyNameTagPresentation(tr)
+    if not IsObjValid(tr) then return end
+    local label = string.format("%s [%s]", SanitizeAsciiLabel(RemotePlayerName, "Partner"), RemotePlayerRole or "GUEST")
+    if LastPuppetNameTagLabel ~= label then
+        LastPuppetNameTagLabel = label
+        pcall(function() tr:SetText(label) end)
+    end
+    if LastPuppetNameTagRole ~= RemotePlayerRole then
+        LastPuppetNameTagRole = RemotePlayerRole
+        if RemotePlayerRole == "HOST" then
+            pcall(function() tr:SetTextRenderColor({R = 255, G = 210, B = 40, A = 255}) end) -- Warm Gold
+        else
+            pcall(function() tr:SetTextRenderColor({R = 30, G = 220, B = 255, A = 255}) end) -- Neon Cyan
+        end
+    end
+end
 
 local function SpawnRemotePuppet(World, loc, rot)
     if IsWorldTearingDown(World) then return nil end
@@ -495,26 +570,42 @@ local function SpawnRemotePuppet(World, loc, rot)
         return nil
     end
 
-    -- 3. Configure meshes and materials
+    -- 3. Configure meshes, visibility, and ticking so animations never freeze in A-pose
+    local resolvedSkComp = nil
+    local resolvedHead = nil
     pcall(function()
         newPuppet:SetActorEnableCollision(false)
-        pcall(function() newPuppet:SetActorTickEnabled(false) end)
-        local skComp = newPuppet.SkeletalMeshComponent or newPuppet.Body
+        pcall(function() newPuppet:SetActorHiddenInGame(false) end)
+        pcall(function() newPuppet.bHidden = false end)
+        -- Keep actor tick enabled so SkeletalMeshComponent / MasterPoseComponent evaluate animations
+        pcall(function() newPuppet:SetActorTickEnabled(true) end)
+        pcall(function()
+            if IsObjValid(newPuppet.CharacterMovement) then
+                newPuppet.CharacterMovement:SetComponentTickEnabled(false)
+                newPuppet.CharacterMovement:Deactivate()
+            end
+        end)
+
+        local skComp = newPuppet.SkeletalMeshComponent or newPuppet.Body or newPuppet.Mesh
         if IsObjValid(skComp) then
-            skComp:SetCollisionEnabled(0)
+            resolvedSkComp = skComp
+            ConfigurePuppetMeshComp(skComp, true)
             local bodyMesh = FindOrLoad(charDef.body)
             if IsObjValid(bodyMesh) then
                 skComp:SetSkeletalMesh(bodyMesh, true)
             end
             skComp:SetWorldScale3D({X = 1.0, Y = 1.0, Z = 1.0})
 
-            -- Biker's head is a separate skeletal mesh: make it follow the body's pose
+            -- Biker's head is a separate skeletal mesh: make it visible and follow the body's pose
             local head = newPuppet.Head
+            local headActive = false
             if IsObjValid(head) then
+                ConfigurePuppetMeshComp(head, true)
                 pcall(function() head:SetMasterPoseComponent(skComp, true) end)
+                headActive = true
             end
 
-            -- Pick animations built for this mesh's skeleton (PlayAnimation switches to SingleNode mode itself)
+            -- Pick animations built for this mesh's skeleton
             local meshSkel = SkeletonName(skComp.SkeletalMesh)
             CachedIdleAnim = PickAnim(AnimCandidates.idle, meshSkel)
             CachedWalkAnim = PickAnim(AnimCandidates.walk, meshSkel)
@@ -523,31 +614,41 @@ local function SpawnRemotePuppet(World, loc, rot)
                 if IsObjValid(fallback) then
                     Log(string.format("[CO-OP] No animation fits skeleton %s; switching puppet body to %s", tostring(meshSkel), FALLBACK_BODY))
                     skComp:SetSkeletalMesh(fallback, true)
-                    if IsObjValid(head) then pcall(function() head:SetVisibility(false, false) end) end
+                    if IsObjValid(head) then
+                        ConfigurePuppetMeshComp(head, false)
+                        headActive = false
+                    end
                     meshSkel = SkeletonName(fallback)
                     CachedIdleAnim = PickAnim(AnimCandidates.idle, meshSkel)
                     CachedWalkAnim = PickAnim(AnimCandidates.walk, meshSkel)
                 end
             end
+            if headActive then resolvedHead = head end
             CachedWalkAnim = CachedWalkAnim or CachedIdleAnim
+            IsPuppetWalking = false
             Log(string.format("[CO-OP] Puppet skeleton %s | idle=%s walk=%s", tostring(meshSkel),
                 IsObjValid(CachedIdleAnim) and CachedIdleAnim:GetFullName() or "NONE",
                 IsObjValid(CachedWalkAnim) and CachedWalkAnim:GetFullName() or "NONE"))
             if IsObjValid(CachedIdleAnim) then
-                pcall(function() skComp:PlayAnimation(CachedIdleAnim, true) end)
+                PlaySkeletalAnimLoop(skComp, CachedIdleAnim, resolvedHead)
             end
         end
     end)
 
     PuppetMeshOffsetZ = 0.0
     pcall(function()
-        local skComp = newPuppet.SkeletalMeshComponent or newPuppet.Body
+        local skComp = resolvedSkComp or newPuppet.SkeletalMeshComponent or newPuppet.Body
         if IsObjValid(skComp) then
             PuppetMeshOffsetZ = skComp:K2_GetComponentLocation().Z - newPuppet:K2_GetActorLocation().Z
         end
     end)
 
     PuppetActor = newPuppet
+    PuppetSkelComp = resolvedSkComp
+    PuppetHeadComp = resolvedHead
+    LastPuppetNameTagLabel = nil
+    LastPuppetNameTagRole = nil
+
     local pName = "Puppet"
     pcall(function() pName = PuppetActor:GetFullName() end)
     Log(string.format("[CO-OP] Remote puppet successfully spawned: %s (mesh Z offset %.1f)", pName, PuppetMeshOffsetZ))
@@ -563,17 +664,10 @@ local function SpawnRemotePuppet(World, loc, rot)
                 pcall(function() NameTagActor:SetActorTickEnabled(false) end)
                 local tr = NameTagActor.TextRender
                 if IsObjValid(tr) then
-                    -- Plain ASCII: the TextRender font has no emoji glyphs (rendered as a box)
-                    local label = string.format("%s [%s]", RemotePlayerName, RemotePlayerRole)
-                    tr:SetText(label)
-                    tr:SetWorldSize(28.0)
+                    tr:SetWorldSize(20.0)
                     tr:SetHorizontalAlignment(1) -- Center
                     tr:SetVerticalAlignment(1)   -- Center
-                    if RemotePlayerRole == "HOST" then
-                        tr:SetTextRenderColor({R = 255, G = 210, B = 40, A = 255}) -- Warm Gold
-                    else
-                        tr:SetTextRenderColor({R = 30, G = 220, B = 255, A = 255}) -- Neon Cyan
-                    end
+                    ApplyNameTagPresentation(tr)
                 end
             end)
             local tName = "TextRenderActor"
@@ -607,7 +701,7 @@ local function SyncLocalPlayerState()
     if LastSentX then
         local moved = math.abs(loc.X - LastSentX) + math.abs(loc.Y - LastSentY) + math.abs(loc.Z - LastSentZ)
         local turned = math.abs(rot.Yaw - LastSentYaw)
-        if moved < 0.5 and turned < 0.5 and (now - LastStateWriteClock < 0.5) then
+        if moved < 0.25 and turned < 0.25 and (now - LastStateWriteClock < 0.35) then
             return
         end
     end
@@ -631,7 +725,7 @@ local function SyncLocalPlayerState()
     end
 end
 
-local function DriveRemotePuppet()
+local function ReadRemotePuppetTarget()
     if not CheckPeerStatus() or not IsInGameplayWorld() then return end
     local f = io.open("net/remote_player.state", "r")
     if not f then return end
@@ -651,68 +745,106 @@ local function DriveRemotePuppet()
 
     -- Lazy spawn remote puppet if not present
     if not IsActorAlive(PuppetActor) then
-        PuppetActor = nil
-        NameTagActor = nil
+        ResetPuppetState()
         local now = os.time()
         if IsInGameplayWorld() and (now - LastSpawnAttempt >= 2) then
             LastSpawnAttempt = now
             SpawnRemotePuppet(World, {X = x, Y = y, Z = z}, {Pitch = pitch, Yaw = yaw, Roll = roll})
         end
+    elseif IsActorAlive(NameTagActor) then
+        pcall(function()
+            local tr = NameTagActor.TextRender
+            if IsObjValid(tr) then ApplyNameTagPresentation(tr) end
+        end)
     end
 
-    if IsActorAlive(PuppetActor) then
-        local newLoc = {X = x, Y = y, Z = z - PuppetMeshOffsetZ}
-        local newRot = {Pitch = pitch, Yaw = yaw, Roll = roll}
+    PuppetTargetX, PuppetTargetY, PuppetTargetZ = x, y, z
+    PuppetTargetPitch, PuppetTargetYaw, PuppetTargetRoll = pitch, yaw, roll
+    if not PuppetCurX then
+        PuppetCurX, PuppetCurY, PuppetCurZ = x, y, z
+        PuppetCurPitch, PuppetCurYaw, PuppetCurRoll = pitch, yaw, roll
+        LastPuppetStepClock = os.clock()
+    end
+end
 
+local function InterpolateRemotePuppet()
+    if not IsActorAlive(PuppetActor) or not PuppetTargetX or not PuppetCurX then return end
+
+    local now = os.clock()
+    local dt = now - LastPuppetStepClock
+    if dt <= 0.001 or dt > 0.5 then dt = 0.05 end
+    LastPuppetStepClock = now
+
+    local dx = PuppetTargetX - PuppetCurX
+    local dy = PuppetTargetY - PuppetCurY
+    local dz = PuppetTargetZ - PuppetCurZ
+    local dist2D = math.sqrt(dx * dx + dy * dy)
+    local dYaw = math.abs((PuppetTargetYaw - PuppetCurYaw + 180) % 360 - 180)
+
+    local prevX, prevY = PuppetCurX, PuppetCurY
+    if dist2D > 1200.0 or math.abs(dz) > 600.0 then
+        -- Large warp/teleport: snap cleanly instead of sliding across the desert
+        PuppetCurX, PuppetCurY, PuppetCurZ = PuppetTargetX, PuppetTargetY, PuppetTargetZ
+        PuppetCurPitch, PuppetCurYaw, PuppetCurRoll = PuppetTargetPitch, PuppetTargetYaw, PuppetTargetRoll
+    elseif (dx * dx + dy * dy + dz * dz) > 0.04 or dYaw > 0.05 then
+        local alpha = math.min(1.0, dt * 12.0)
+        PuppetCurX = PuppetCurX + dx * alpha
+        PuppetCurY = PuppetCurY + dy * alpha
+        PuppetCurZ = PuppetCurZ + dz * alpha
+        PuppetCurPitch = LerpAngle(PuppetCurPitch, PuppetTargetPitch, alpha)
+        PuppetCurYaw = LerpAngle(PuppetCurYaw, PuppetTargetYaw, alpha)
+        PuppetCurRoll = LerpAngle(PuppetCurRoll, PuppetTargetRoll, alpha)
+
+        local newLoc = {X = PuppetCurX, Y = PuppetCurY, Z = PuppetCurZ - PuppetMeshOffsetZ}
+        local newRot = {Pitch = PuppetCurPitch, Yaw = PuppetCurYaw, Roll = PuppetCurRoll}
         -- CRITICAL CRASH FIX: Always pass empty table {} for SweepHitResult, NEVER nil!
         pcall(function()
             PuppetActor:K2_SetActorLocationAndRotation(newLoc, newRot, false, {}, false)
         end)
+    end
 
-        -- Calculate displacement speed to drive Walk/Idle animations
-        local dx = x - LastPuppetX
-        local dy = y - LastPuppetY
-        local distMoved = math.sqrt(dx * dx + dy * dy)
-        LastPuppetX = x
-        LastPuppetY = y
-
-        local skComp = nil
-        pcall(function() skComp = PuppetActor.SkeletalMeshComponent or PuppetActor.Body end)
-        if IsObjValid(skComp) then
-            if distMoved > 2.0 then
-                PuppetStillTicks = 0
-                if not IsPuppetWalking and IsObjValid(CachedWalkAnim) then
-                    IsPuppetWalking = true
-                    pcall(function() skComp:PlayAnimation(CachedWalkAnim, true) end)
-                end
-            else
-                -- Relay updates arrive with gaps; only idle after ~300 ms without movement to avoid flicker
-                PuppetStillTicks = PuppetStillTicks + 1
-                if IsPuppetWalking and PuppetStillTicks >= 6 and IsObjValid(CachedIdleAnim) then
-                    IsPuppetWalking = false
-                    pcall(function() skComp:PlayAnimation(CachedIdleAnim, true) end)
-                end
+    -- Derive horizontal speed (units/sec) over dt to switch Walk/Idle cleanly
+    local stepDx = PuppetCurX - prevX
+    local stepDy = PuppetCurY - prevY
+    local speed = math.sqrt(stepDx * stepDx + stepDy * stepDy) / dt
+    if not IsObjValid(PuppetSkelComp) then
+        pcall(function() PuppetSkelComp = PuppetActor.SkeletalMeshComponent or PuppetActor.Body or PuppetActor.Mesh end)
+    end
+    if not IsObjValid(PuppetHeadComp) then
+        pcall(function() PuppetHeadComp = PuppetActor.Head end)
+    end
+    if IsObjValid(PuppetSkelComp) then
+        if speed > 25.0 then
+            LastPuppetMoveClock = now
+            if not IsPuppetWalking and IsObjValid(CachedWalkAnim) then
+                IsPuppetWalking = true
+                PlaySkeletalAnimLoop(PuppetSkelComp, CachedWalkAnim, PuppetHeadComp)
+            end
+        elseif speed < 15.0 and (now - LastPuppetMoveClock) >= 0.25 then
+            if IsPuppetWalking and IsObjValid(CachedIdleAnim) then
+                IsPuppetWalking = false
+                PlaySkeletalAnimLoop(PuppetSkelComp, CachedIdleAnim, PuppetHeadComp)
             end
         end
+    end
 
-        -- Update 3D Floating Billboard Name Tag
-        if IsActorAlive(NameTagActor) then
-            local tagLoc = {X = x, Y = y, Z = z + NAMETAG_HEIGHT}
-            local tagYaw = yaw
-            local localPlayer = GetLocalPlayer()
-            if IsActorAlive(localPlayer) then
-                local pLoc = nil
-                pcall(function() pLoc = localPlayer:K2_GetActorLocation() end)
-                if pLoc then
-                    local vX = pLoc.X - x
-                    local vY = pLoc.Y - y
-                    tagYaw = math.atan(vY, vX) * (180.0 / math.pi)
-                end
+    -- Keep 3D Floating Billboard Name Tag positioned above head and facing local player
+    if IsActorAlive(NameTagActor) then
+        local tagLoc = {X = PuppetCurX, Y = PuppetCurY, Z = PuppetCurZ + NAMETAG_HEIGHT}
+        local tagYaw = PuppetCurYaw
+        local localPlayer = GetLocalPlayer()
+        if IsActorAlive(localPlayer) then
+            local pLoc = nil
+            pcall(function() pLoc = localPlayer:K2_GetActorLocation() end)
+            if pLoc then
+                local vX = pLoc.X - PuppetCurX
+                local vY = pLoc.Y - PuppetCurY
+                tagYaw = math.atan(vY, vX) * (180.0 / math.pi)
             end
-            pcall(function()
-                NameTagActor:K2_SetActorLocationAndRotation(tagLoc, {Pitch = 0.0, Yaw = tagYaw, Roll = 0.0}, false, {}, false)
-            end)
         end
+        pcall(function()
+            NameTagActor:K2_SetActorLocationAndRotation(tagLoc, {Pitch = 0.0, Yaw = tagYaw, Roll = 0.0}, false, {}, false)
+        end)
     end
 end
 
@@ -1075,12 +1207,22 @@ local function SpawnProxy(p)
         if IsActorAlive(a) then
             pcall(function()
                 a:SetActorEnableCollision(false)
-                pcall(function() a:SetActorTickEnabled(false) end)
+                pcall(function() a:SetActorHiddenInGame(false) end)
+                pcall(function() a:SetActorTickEnabled(p.kind == "npc") end)
                 local c = isStatic and a.StaticMeshComponent or a.SkeletalMeshComponent
                 if IsObjValid(c) then
                     pcall(function() c:SetMobility(2) end) -- Movable, or K2_SetActorLocation is ignored
                     pcall(function() c:SetCollisionEnabled(0) end)
-                    if isStatic then c:SetStaticMesh(mesh) else c:SetSkeletalMesh(mesh, true) end
+                    pcall(function() c.bHiddenInGame = false end)
+                    pcall(function() c:SetHiddenInGame(false, true) end)
+                    pcall(function() c:SetVisibility(true, true) end)
+                    if isStatic then
+                        c:SetStaticMesh(mesh)
+                    else
+                        c:SetSkeletalMesh(mesh, true)
+                        pcall(function() c.VisibilityBasedAnimTickOption = 0 end)
+                        pcall(function() c:SetComponentTickEnabled(true) end)
+                    end
                     -- Extra character parts (head, hair, clothes) follow the body's pose
                     if IsObjValid(p.body) then
                         c:SetMasterPoseComponent(p.body, true)
@@ -1099,18 +1241,16 @@ local function SpawnProxy(p)
         if skel then
             p.idle = PickAnim(AnimCandidates.idle, skel)
             p.walk = PickAnim(AnimCandidates.walk, skel) or p.idle
-            if IsObjValid(p.idle) then pcall(function() p.body:PlayAnimation(p.idle, true) end) end
+            if IsObjValid(p.idle) then
+                PlaySkeletalAnimLoop(p.body, p.idle, nil)
+            end
         end
     end
     p.cur = {X = t.X, Y = t.Y, Z = t.Z, Pitch = t.Pitch, Yaw = t.Yaw, Roll = t.Roll}
     p.walking, p.still = false, 0
 end
 
-local function LerpAngle(a, b, f)
-    return a + ((b - a + 180) % 360 - 180) * f
-end
-
--- Guest, 20 Hz: smooth proxies toward the host's latest 10 Hz transforms
+-- Guest, 20 Hz: smooth proxies toward the host's latest transforms
 local function DriveProxies()
     if IsWorldTearingDown(GetCurrentWorld()) then return end
     for _, p in pairs(Proxies) do
@@ -1136,13 +1276,13 @@ local function DriveProxies()
                     p.still = 0
                     if not p.walking then
                         p.walking = true
-                        pcall(function() p.body:PlayAnimation(p.walk, true) end)
+                        PlaySkeletalAnimLoop(p.body, p.walk, nil)
                     end
                 else
                     p.still = p.still + 1
                     if p.walking and p.still >= 6 and IsObjValid(p.idle) then
                         p.walking = false
-                        pcall(function() p.body:PlayAnimation(p.idle, true) end)
+                        PlaySkeletalAnimLoop(p.body, p.idle, nil)
                     end
                 end
             end
@@ -2005,22 +2145,28 @@ RegisterKeyBind(Key.F, function()
 end)
 
 -- Loops
-LoopAsync(250, function()
+-- 20 Hz visual smoothing (only while connected & inside gameplay); reads/writes IPC at 10 Hz
+local FastTick = 0
+LoopAsync(50, function()
     if (Role ~= "host" and Role ~= "guest") or not CheckPeerStatus() then
         return false
     end
+    FastTick = FastTick + 1
     SafeExec(function()
         if not IsGameplaySettled() then return end
-        SyncLocalPlayerState()
-        DriveRemotePuppet()
-        ProcessIncomingEvents()
+        if FastTick % 2 == 0 then
+            SyncLocalPlayerState()
+            ReadRemotePuppetTarget()
+            ProcessIncomingEvents()
+        end
+        InterpolateRemotePuppet()
         if Role == "guest" then DriveProxies() end
     end)
     return false
 end)
 
--- Host, 2 Hz: stream customer/car/trash transforms (only while a partner is listening)
-LoopAsync(500, function()
+-- Host, 4 Hz: stream customer/car/trash transforms (only while a partner is listening)
+LoopAsync(250, function()
     if Role ~= "host" or not CheckPeerStatus() then
         return false
     end
@@ -2084,8 +2230,7 @@ LoopAsync(1000, function()
             if HasEnteredGameplay then
                 HasEnteredGameplay = false
                 GameplayEnterClock = 0.0
-                PuppetActor = nil
-                NameTagActor = nil
+                ResetPuppetState()
                 InvalidateWorldCaches()
                 ResetQuestTracking()
                 ClearProxies()

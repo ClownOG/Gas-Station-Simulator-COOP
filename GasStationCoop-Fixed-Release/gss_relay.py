@@ -196,6 +196,38 @@ def write_peer_state(netdir, connected, role, ip, name, char_id, force=False):
         _last_peer_state["name"] = name
 
 
+def pump_outbound_ipc(sock, dest_addr, local_state_file, events_out_file, now, last_mtime, last_heartbeat, last_pos_bytes):
+    """Send updated local_player.state and events.out over UDP without advancing mtime on empty/mid-write reads."""
+    if os.path.exists(local_state_file):
+        try:
+            mtime = os.path.getmtime(local_state_file)
+            if mtime != last_mtime or (now - last_heartbeat > 0.25):
+                with open(local_state_file, "rb") as f:
+                    st_bytes = f.read().strip()
+                if st_bytes:
+                    if st_bytes != last_pos_bytes or (now - last_heartbeat > 0.25):
+                        sock.sendto(b"POS:" + st_bytes, dest_addr)
+                        last_pos_bytes = st_bytes
+                    last_mtime = mtime
+                    last_heartbeat = now
+        except Exception:
+            pass
+
+    if os.path.exists(events_out_file):
+        try:
+            with open(events_out_file, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read()
+            os.remove(events_out_file)
+            for line in lines.splitlines():
+                line = line.strip()
+                if line:
+                    sock.sendto(b"EVT:" + line.encode("utf-8"), dest_addr)
+        except Exception:
+            pass
+
+    return last_mtime, last_heartbeat, last_pos_bytes
+
+
 class NetworkRelayHost:
     def __init__(self, netdir, port=DEFAULT_PORT, server_name=None):
         self.netdir = netdir
@@ -240,6 +272,7 @@ class NetworkRelayHost:
         events_out_file = os.path.join(self.netdir, "events.out")
         last_mtime = 0
         last_heartbeat = 0
+        last_pos_bytes = None
         last_profile_sync = 0
         was_connected = False
 
@@ -262,32 +295,18 @@ class NetworkRelayHost:
                     last_profile_sync = now
 
                 if is_connected:
-                    if os.path.exists(local_state_file):
-                        try:
-                            mtime = os.path.getmtime(local_state_file)
-                            if mtime != last_mtime or (now - last_heartbeat > 0.25):
-                                with open(local_state_file, "rb") as f:
-                                    st_bytes = f.read().strip()
-                                if st_bytes:
-                                    self.sock.sendto(b"POS:" + st_bytes, self.client_addr)
-                                last_mtime = mtime
-                                last_heartbeat = now
-                        except Exception:
-                            pass
+                    last_mtime, last_heartbeat, last_pos_bytes = pump_outbound_ipc(
+                        self.sock,
+                        self.client_addr,
+                        local_state_file,
+                        events_out_file,
+                        now,
+                        last_mtime,
+                        last_heartbeat,
+                        last_pos_bytes,
+                    )
 
-                    if os.path.exists(events_out_file):
-                        try:
-                            with open(events_out_file, "r") as f:
-                                lines = f.read()
-                            os.remove(events_out_file)
-                            for line in lines.splitlines():
-                                line = line.strip()
-                                if line:
-                                    self.sock.sendto(b"EVT:" + line.encode("utf-8"), self.client_addr)
-                        except Exception:
-                            pass
-
-                time.sleep(0.025 if is_connected else 0.1)
+                time.sleep(0.02 if is_connected else 0.1)
         except Exception:
             pass
         finally:
@@ -335,6 +354,12 @@ class NetworkRelayHost:
                 if data == b"GSS_DISCOVER":
                     offer = f"GSS_OFFER:{self.port}:{self.server_name}".encode("utf-8")
                     self.sock.sendto(offer, addr)
+                    continue
+
+                if data.startswith((b"GSS_BEACON:", b"GSS_OFFER:")):
+                    continue
+
+                if not data.startswith((b"HELLO:", b"CHAR:", b"PING", b"POS:", b"EVT:")):
                     continue
 
                 self.client_addr = addr
@@ -427,6 +452,7 @@ class NetworkRelayClient:
         last_mtime = 0
         last_ping = 0
         last_heartbeat = 0
+        last_pos_bytes = None
         last_hello = 0
 
         try:
@@ -453,32 +479,19 @@ class NetworkRelayClient:
                     self.connected = False
                     write_peer_state(self.netdir, False, "host", self.host_addr[0], self.peer_name, self.peer_char, force=True)
 
-                if self.connected and os.path.exists(local_state_file):
-                    try:
-                        mtime = os.path.getmtime(local_state_file)
-                        if mtime != last_mtime or (now - last_heartbeat > 0.25):
-                            with open(local_state_file, "rb") as f:
-                                st_bytes = f.read().strip()
-                            if st_bytes:
-                                self.sock.sendto(b"POS:" + st_bytes, self.host_addr)
-                            last_mtime = mtime
-                            last_heartbeat = now
-                    except Exception:
-                        pass
+                if self.connected:
+                    last_mtime, last_heartbeat, last_pos_bytes = pump_outbound_ipc(
+                        self.sock,
+                        self.host_addr,
+                        local_state_file,
+                        events_out_file,
+                        now,
+                        last_mtime,
+                        last_heartbeat,
+                        last_pos_bytes,
+                    )
 
-                if self.connected and os.path.exists(events_out_file):
-                    try:
-                        with open(events_out_file, "r") as f:
-                            lines = f.read()
-                        os.remove(events_out_file)
-                        for line in lines.splitlines():
-                            line = line.strip()
-                            if line:
-                                self.sock.sendto(b"EVT:" + line.encode("utf-8"), self.host_addr)
-                    except Exception:
-                        pass
-
-                time.sleep(0.025 if self.connected else 0.1)
+                time.sleep(0.02 if self.connected else 0.1)
         except Exception:
             pass
         finally:
